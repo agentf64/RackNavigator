@@ -4,7 +4,7 @@ Navigator is inspired by a common feature found in image-editing applications: t
 
 I've used VCV Rack since version 1, and as the module library has grown, I haven't come across anything that provides quite the same type of navigation. Navigator was created to fill that gap.
 
-My development skills are limited, and much of this module was created with the assistance of AI. Because of that, I chose to release Navigator under **CC0-1.0**, so other developers are free to use it, modify it, improve it, or take inspiration from it.
+My development skills are limited, and much of this module was created with the assistance of AI. Because of that, I chose to release Navigator under **GPL v3**, so other developers are free to use it, modify it, improve it, or take inspiration from it.
 
 ## How It Works
 
