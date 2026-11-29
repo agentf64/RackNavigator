@@ -1,4 +1,5 @@
 #include "plugin.hpp"
+#include <atomic>
 
 Plugin* pluginInstance;
 
@@ -15,8 +16,14 @@ static int hotkeyMods = GLFW_MOD_ALT;
 static bool listeningForHotkey = false;
 static std::string hotkeyStatusMsg;
 static bool darkPanel = true;        // true = dark panel, false = light panel
-static bool closeWithHotkey = true;  // pressing the hotkey again closes the map
-static bool closeWithEsc = true;     // pressing Esc closes the map
+
+// Number of Navigator modules currently in the patch.
+// The hotkey, click-outside and Esc handling only work while this is > 0.
+static std::atomic<int> activeModuleCount(0);
+
+static bool navigatorActive() {
+	return activeModuleCount.load() > 0;
+}
 
 static std::string getSettingsPath() {
 	return asset::user("Navigator.json");
@@ -29,8 +36,6 @@ static void saveHotkeySettings() {
 	json_object_set_new(rootJ, "button", json_integer(hotkeyButton));
 	json_object_set_new(rootJ, "mods", json_integer(hotkeyMods));
 	json_object_set_new(rootJ, "darkPanel", json_boolean(darkPanel));
-	json_object_set_new(rootJ, "closeWithHotkey", json_boolean(closeWithHotkey));
-	json_object_set_new(rootJ, "closeWithEsc", json_boolean(closeWithEsc));
 	FILE* file = fopen(getSettingsPath().c_str(), "w");
 	if (file) {
 		json_dumpf(rootJ, file, JSON_INDENT(2));
@@ -52,17 +57,24 @@ static void loadHotkeySettings() {
 	json_t* buttonJ = json_object_get(rootJ, "button");
 	json_t* modsJ = json_object_get(rootJ, "mods");
 	json_t* darkJ = json_object_get(rootJ, "darkPanel");
-	json_t* closeHotkeyJ = json_object_get(rootJ, "closeWithHotkey");
-	json_t* closeEscJ = json_object_get(rootJ, "closeWithEsc");
 
 	if (typeJ) hotkeyType = json_integer_value(typeJ);
 	if (keyJ) hotkeyKey = json_integer_value(keyJ);
 	if (buttonJ) hotkeyButton = json_integer_value(buttonJ);
 	if (modsJ) hotkeyMods = json_integer_value(modsJ) & RACK_MOD_MASK;
 	if (darkJ) darkPanel = json_is_true(darkJ);
-	if (closeHotkeyJ) closeWithHotkey = json_is_true(closeHotkeyJ);
-	if (closeEscJ) closeWithEsc = json_is_true(closeEscJ);
 	json_decref(rootJ);
+}
+
+// Settings are loaded lazily the first time a Navigator widget is created,
+// not when the plugin loads.
+static bool settingsLoaded = false;
+
+static void ensureSettingsLoaded() {
+	if (!settingsLoaded) {
+		settingsLoaded = true;
+		loadHotkeySettings();
+	}
 }
 
 static bool isModifierKey(int key) {
@@ -150,16 +162,6 @@ static void setDarkPanel(bool dark) {
 	saveHotkeySettings();
 }
 
-static void setCloseWithHotkey(bool v) {
-	closeWithHotkey = v;
-	saveHotkeySettings();
-}
-
-static void setCloseWithEsc(bool v) {
-	closeWithEsc = v;
-	saveHotkeySettings();
-}
-
 // Don't fire a plain-key hotkey while the user is typing in a text box
 // (module browser search, rename fields, etc.)
 static bool isTypingInTextField() {
@@ -242,15 +244,14 @@ struct NavigatorOverlay : widget::OpaqueWidget {
 	}
 
 	void onHoverKey(const HoverKeyEvent& e) override {
-		// While the map is open and the mouse is over it, handle the close keys here
+		// While the map is open and the mouse is over it, Esc or the hotkey closes it
 		if (e.action == GLFW_PRESS) {
-			if (closeWithEsc && e.key == GLFW_KEY_ESCAPE) {
+			if (e.key == GLFW_KEY_ESCAPE) {
 				hide();
 				e.consume(this);
 				return;
 			}
-			if (closeWithHotkey
-				&& hotkeyType == HOTKEY_KEY
+			if (hotkeyType == HOTKEY_KEY
 				&& e.key == hotkeyKey
 				&& (e.mods & RACK_MOD_MASK) == hotkeyMods) {
 				hide();
@@ -263,8 +264,7 @@ struct NavigatorOverlay : widget::OpaqueWidget {
 
 	void onButton(const ButtonEvent& e) override {
 		// Mouse-button hotkey pressed again while over the map: close it
-		if (closeWithHotkey
-			&& hotkeyType == HOTKEY_MOUSE
+		if (hotkeyType == HOTKEY_MOUSE
 			&& e.action == GLFW_PRESS
 			&& e.button == hotkeyButton
 			&& (e.mods & RACK_MOD_MASK) == hotkeyMods) {
@@ -293,6 +293,7 @@ struct NavigatorOverlay : widget::OpaqueWidget {
 };
 
 // --- 2. FULL-SCREEN HOTKEY LISTENER ---
+// Only does anything while at least one Navigator module is in the patch.
 struct GlobalHotkeyListener : widget::Widget {
 	NavigatorOverlay* overlay = nullptr;
 
@@ -306,13 +307,17 @@ struct GlobalHotkeyListener : widget::Widget {
 			box.pos = math::Vec(0.f, 0.f);
 			box.size = parent->box.size;
 		}
+
+		// No Navigator module in the patch: make sure everything is switched off
+		if (!navigatorActive()) {
+			if (overlay && overlay->isVisible()) overlay->hide();
+			listeningForHotkey = false;
+			mousePending = false;
+		}
 		Widget::step();
 	}
 
 	void toggleOverlay() {
-		// If "close with hotkey" is off, the hotkey only opens the map
-		if (overlay && overlay->isVisible() && !closeWithHotkey) return;
-
 		if (!overlay) {
 			overlay = new NavigatorOverlay();   // created hidden
 			APP->scene->addChild(overlay);
@@ -331,7 +336,7 @@ struct GlobalHotkeyListener : widget::Widget {
 
 	void draw(const DrawArgs& args) override {
 		// Show a banner while waiting for the user to press a new hotkey
-		if (listeningForHotkey) {
+		if (listeningForHotkey && navigatorActive()) {
 			float w = 440.f;
 			float h = 36.f;
 			float x = (box.size.x - w) / 2.f;
@@ -355,6 +360,12 @@ struct GlobalHotkeyListener : widget::Widget {
 	}
 
 	void onHoverKey(const HoverKeyEvent& e) override {
+		// No Navigator module in the patch: do nothing at all
+		if (!navigatorActive()) {
+			Widget::onHoverKey(e);
+			return;
+		}
+
 		// --- Capture mode: the next key becomes the new hotkey ---
 		if (listeningForHotkey) {
 			if (e.action == GLFW_PRESS) {
@@ -374,8 +385,7 @@ struct GlobalHotkeyListener : widget::Widget {
 		}
 
 		// --- Esc closes the map when it is open ---
-		if (closeWithEsc
-			&& e.action == GLFW_PRESS
+		if (e.action == GLFW_PRESS
 			&& e.key == GLFW_KEY_ESCAPE
 			&& overlay && overlay->isVisible()) {
 			overlay->hide();
@@ -397,6 +407,12 @@ struct GlobalHotkeyListener : widget::Widget {
 	}
 
 	void onButton(const ButtonEvent& e) override {
+		// No Navigator module in the patch: do nothing at all
+		if (!navigatorActive()) {
+			Widget::onButton(e);
+			return;
+		}
+
 		// --- Capture mode: a middle/side mouse button becomes the new hotkey ---
 		if (listeningForHotkey) {
 			if (e.action == GLFW_PRESS && e.button >= GLFW_MOUSE_BUTTON_MIDDLE) {
@@ -454,6 +470,11 @@ static void ensureListenerInstalled() {
 struct NavigatorModule : Module {
 	NavigatorModule() {
 		config(0, 0, 0, 0);
+		activeModuleCount++;   // a real Navigator module now exists in the patch
+	}
+
+	~NavigatorModule() {
+		activeModuleCount--;   // removed from the patch: hotkey switches off if it was the last one
 	}
 };
 
@@ -470,7 +491,15 @@ struct NavigatorWidget : ModuleWidget {
 		setModule(module);
 		// Standard 3HP width (15px * 3 = 45px) x 380px height
 		box.size = math::Vec(RACK_GRID_WIDTH * 3, RACK_GRID_HEIGHT);
-		ensureListenerInstalled();
+
+		// Load saved theme/hotkey (also needed so the module browser preview matches)
+		ensureSettingsLoaded();
+
+		// Only a REAL module in a patch installs the hotkey listener.
+		// In the module browser, 'module' is null (preview only), so nothing is enabled.
+		if (module) {
+			ensureListenerInstalled();
+		}
 
 		logoDark = new widget::SvgWidget;
 		logoDark->setSvg(APP->window->loadSvg(asset::plugin(pluginInstance, "res/logo-dark.svg")));
@@ -558,17 +587,6 @@ struct NavigatorWidget : ModuleWidget {
 		menu->addChild(createMenuItem("Reset hotkey to Alt+M", "", []() {
 			setHotkeyKey(GLFW_KEY_M, GLFW_MOD_ALT);
 		}));
-
-		menu->addChild(new MenuSeparator);
-		menu->addChild(createMenuLabel("Closing the map"));
-		menu->addChild(createCheckMenuItem("Hotkey again closes map", "",
-			[]() { return closeWithHotkey; },
-			[]() { setCloseWithHotkey(!closeWithHotkey); }
-		));
-		menu->addChild(createCheckMenuItem("Esc closes map", "",
-			[]() { return closeWithEsc; },
-			[]() { setCloseWithEsc(!closeWithEsc); }
-		));
 	}
 };
 
@@ -576,6 +594,5 @@ Model* modelNavigator = createModel<NavigatorModule, NavigatorWidget>("Navigator
 
 void init(Plugin* p) {
 	pluginInstance = p;
-	loadHotkeySettings();
 	p->addModel(modelNavigator);
 }
