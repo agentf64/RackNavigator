@@ -6,7 +6,8 @@
   "license": "GPL-3.0-or-later",
   "author": "Fighting Pint",
   "authorEmail": "agentf64@gmail.com",
-  "authorUrl": "",
+  "authorUrl": "https://www.fightingpint.com",
+  "manualUrl": "https://github.com/agentf64/RackNavigator",
   "pluginUrl": "https://github.com/agentf64/RackNavigator",
   "sourceUrl": "https://github.com/agentf64/RackNavigator",
   "modules": [
